@@ -7,8 +7,10 @@
 local dkjson = require "dkjson"
 local curl = require("lcurl.safe")
 local m_max = math.max
+local m_floor = math.floor
 local s_format = string.format
 local t_insert = table.insert
+local unpack = unpack
 
 -- TODO generate these from data files
 local itemCategoryTags = {
@@ -100,8 +102,62 @@ local eldritchModSlots = {
 
 local MAX_FILTERS = 35
 
+local basicTradePseudoStats = {
+	{ tradeModId = "pseudo.pseudo_total_life", modType = "BASE", modNames = { "Life" } },
+	{ tradeModId = "pseudo.pseudo_total_mana", modType = "BASE", modNames = { "Mana" } },
+	{ tradeModId = "pseudo.pseudo_total_strength", modType = "BASE", modNames = { "Strength" } },
+	{ tradeModId = "pseudo.pseudo_total_dexterity", modType = "BASE", modNames = { "Dexterity" } },
+	{ tradeModId = "pseudo.pseudo_total_intelligence", modType = "BASE", modNames = { "Intelligence" } },
+	{ tradeModId = "pseudo.pseudo_total_fire_resistance", modType = "BASE", modNames = { "FireResist" } },
+	{ tradeModId = "pseudo.pseudo_total_cold_resistance", modType = "BASE", modNames = { "ColdResist" } },
+	{ tradeModId = "pseudo.pseudo_total_lightning_resistance", modType = "BASE", modNames = { "LightningResist" } },
+	{ tradeModId = "pseudo.pseudo_total_chaos_resistance", modType = "BASE", modNames = { "ChaosResist" } },
+	{ tradeModId = "pseudo.pseudo_increased_movement_speed", modType = "INC", modNames = { "MovementSpeed" } },
+}
+
+local flatAccuracyFilterIds = {
+	explicit = "explicit.stat_803737631",
+	implicit = "implicit.stat_803737631",
+}
+
 local function logToFile(...)
 	ConPrintf(...)
+end
+
+local function sumFlatAccuracy(modLines)
+	local total = 0
+	for _, modLine in ipairs(modLines or {}) do
+		if modLine.modList and not modLine.extra then
+			for _, mod in ipairs(modLine.modList) do
+				if mod.name == "Accuracy" and mod.type == "BASE" and mod.flags == 0 and mod.keywordFlags == 0 and not mod[1] then
+					total = total + mod.value
+				end
+			end
+		end
+	end
+	return total
+end
+
+local function sumBasicModValues(modList, modType, modNames)
+	if not modList then
+		return 0
+	end
+	if modList.Sum then
+		return modList:Sum(modType, nil, unpack(modNames))
+	end
+
+	local modNameLookup = { }
+	for _, modName in ipairs(modNames) do
+		modNameLookup[modName] = true
+	end
+
+	local total = 0
+	for _, mod in ipairs(modList) do
+		if modNameLookup[mod.name] and mod.type == modType and mod.value and not mod[1] then
+			total = total + mod.value
+		end
+	end
+	return total
 end
 
 local TradeQueryGeneratorClass = newClass("TradeQueryGenerator", function(self, queryTab)
@@ -113,6 +169,58 @@ local TradeQueryGeneratorClass = newClass("TradeQueryGenerator", function(self, 
 	self.lastMaxPriceTypeIndex = nil
 	self.lastMaxLevel = nil
 end)
+
+function TradeQueryGeneratorClass:GetItemModListForSlot(item, slot)
+	if not item then
+		return nil
+	end
+	if not item.slotModList then
+		return item.modList
+	end
+	if item.type == "Ring" and slot and slot.slotName == "Ring 3" then
+		return item.slotModList[3] or item.modList
+	end
+	if slot and slot.slotName and slot.slotName:find(" 2") then
+		return item.slotModList[2] or item.modList
+	end
+	return item.slotModList[1] or item.modList
+end
+
+function TradeQueryGeneratorClass:BuildBasicStatFilters(item, slot)
+	local filters = { }
+	local modList = self:GetItemModListForSlot(item, slot)
+	if not modList then
+		return filters
+	end
+
+	for _, statDef in ipairs(basicTradePseudoStats) do
+		local value = m_floor(sumBasicModValues(modList, statDef.modType, statDef.modNames))
+		if value > 0 then
+			t_insert(filters, {
+				id = statDef.tradeModId,
+				value = { min = value },
+			})
+		end
+	end
+
+	local implicitAccuracy = m_floor(sumFlatAccuracy(item.implicitModLines))
+	if implicitAccuracy > 0 then
+		t_insert(filters, {
+			id = flatAccuracyFilterIds.implicit,
+			value = { min = implicitAccuracy },
+		})
+	end
+
+	local explicitAccuracy = m_floor(sumFlatAccuracy(item.explicitModLines))
+	if explicitAccuracy > 0 then
+		t_insert(filters, {
+			id = flatAccuracyFilterIds.explicit,
+			value = { min = explicitAccuracy },
+		})
+	end
+
+	return filters
+end
 
 local function fetchStats()
 	local tradeStats = ""
@@ -894,6 +1002,10 @@ end
 function TradeQueryGeneratorClass:FinishQuery()
 	-- Calc original item Stats without anoint or enchant, and use that diff as a basis for default min sum.
 	local originalItem = self.calcContext.slot and self.itemsTab.items[self.calcContext.slot.selItemId]
+	local basicStatFilters = { }
+	if self.calcContext.options.preserveBasics and originalItem then
+		basicStatFilters = self:BuildBasicStatFilters(originalItem, self.calcContext.slot)
+	end
 	self.calcContext.testItem.explicitModLines = { }
 	if originalItem then
 		for _, modLine in ipairs(originalItem.explicitModLines) do
@@ -965,8 +1077,9 @@ function TradeQueryGeneratorClass:FinishQuery()
 	if options.sockets and options.sockets > 0 then
 		num_extra = num_extra + 1
 	end
+	num_extra = num_extra + #basicStatFilters
 
-	local effective_max = MAX_FILTERS - num_extra
+	local effective_max = m_max(MAX_FILTERS - num_extra, 0)
 
 	-- Prioritize top mods by abs(weight)
 	table.sort(self.modWeights, function(a, b) return math.abs(a.weight) > math.abs(b.weight) end)
@@ -994,6 +1107,10 @@ function TradeQueryGeneratorClass:FinishQuery()
 	end
 	if options.influence2 > 1 then
 		t_insert(andFilters.filters, { id = hasInfluenceModIds[options.influence2 - 1] })
+		filters = filters + 1
+	end
+	for _, filter in ipairs(basicStatFilters) do
+		t_insert(andFilters.filters, filter)
 		filters = filters + 1
 	end
 
@@ -1090,6 +1207,7 @@ function TradeQueryGeneratorClass:RequestQuery(slot, context, statWeights, callb
 	local controls = { }
 	local options = { }
 	local popupHeight = 110
+	local existingItem = slot and self.itemsTab.items[slot.selItemId]
 
 	local isJewelSlot = slot and slot.slotName:find("Jewel") ~= nil
 	local isAbyssalJewelSlot = slot and slot.slotName:find("Abyssal") ~= nil
@@ -1136,6 +1254,13 @@ function TradeQueryGeneratorClass:RequestQuery(slot, context, statWeights, callb
 		controls.includeEldritch = new("CheckBoxControl", {"TOPRIGHT",lastItemAnchor,"BOTTOMRIGHT"}, {0, 5, 18}, "Eldritch Mods:", function(state) end)
 		controls.includeEldritch.state = (self.lastIncludeEldritch == true)
 		updateLastAnchor(controls.includeEldritch)
+	end
+
+	if existingItem then
+		controls.preserveBasics = new("CheckBoxControl", {"TOPRIGHT",lastItemAnchor,"BOTTOMRIGHT"}, {0, 5, 18}, "Preserve basic stats:", function(state) end)
+		controls.preserveBasics.state = (self.lastPreserveBasics == true)
+		controls.preserveBasics.tooltipText = "Require replacements to cover the current item's life, mana, movement speed, resistance, attribute, and flat accuracy bonuses."
+		updateLastAnchor(controls.preserveBasics)
 	end
 
 	if isJewelSlot then
@@ -1233,6 +1358,9 @@ function TradeQueryGeneratorClass:RequestQuery(slot, context, statWeights, callb
 		end
 		if controls.includeTalisman then
 			self.lastIncludeTalisman, options.includeTalisman = controls.includeTalisman.state, controls.includeTalisman.state
+		end
+		if controls.preserveBasics then
+			self.lastPreserveBasics, options.preserveBasics = controls.preserveBasics.state, controls.preserveBasics.state
 		end
 		if controls.influence1 then
 			self.lastInfluence1, options.influence1 = controls.influence1.selIndex, controls.influence1.selIndex
