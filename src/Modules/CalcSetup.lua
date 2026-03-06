@@ -672,11 +672,14 @@ function calcs.initEnv(build, mode, override, specEnv)
 		for _, slot in pairs(build.itemsTab.orderedSlots) do
 			local slotName = slot.slotName
 			local item
-			if slotName == override.repSlotName then
+			local repWeapon1 = (override.repItems and override.repItems["Weapon 1"]) or (override.repSlotName and override.repSlotName:match("^Weapon 1") and override.repItem) or nil
+			if override.repItems and override.repItems[slotName] then
+				item = override.repItems[slotName]
+			elseif slotName == override.repSlotName then
 				item = override.repItem
-			elseif override.repItem and override.repSlotName:match("^Weapon 1") and slotName:match("^Weapon 2") and
-			(override.repItem.base.type == "Staff" or override.repItem.base.type == "Two Handed Sword" or override.repItem.base.type == "Two Handed Axe" or override.repItem.base.type == "Two Handed Mace"
-			or (override.repItem.base.type == "Bow" and item and item.base.type ~= "Quiver")) then
+			elseif repWeapon1 and slotName:match("^Weapon 2") and
+			(repWeapon1.base.type == "Staff" or repWeapon1.base.type == "Two Handed Sword" or repWeapon1.base.type == "Two Handed Axe" or repWeapon1.base.type == "Two Handed Mace"
+			or (repWeapon1.base.type == "Bow" and item and item.base.type ~= "Quiver")) then
 				goto continue
 			elseif slot.nodeId and override.spec then
 				item = build.itemsTab.items[env.spec.jewels[slot.nodeId]]
