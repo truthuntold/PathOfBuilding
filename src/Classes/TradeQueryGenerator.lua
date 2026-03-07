@@ -8,9 +8,9 @@ local dkjson = require "dkjson"
 local curl = require("lcurl.safe")
 local m_max = math.max
 local m_floor = math.floor
+local m_min = math.min
 local s_format = string.format
 local t_insert = table.insert
-local unpack = unpack
 
 -- TODO generate these from data files
 local itemCategoryTags = {
@@ -101,10 +101,9 @@ local eldritchModSlots = {
 }
 
 local MAX_FILTERS = 35
+local DEFAULT_ELEMENTAL_RESIST_BUFFER = 17
 
 local basicTradePseudoStats = {
-	{ tradeModId = "pseudo.pseudo_total_life", modType = "BASE", modNames = { "Life" } },
-	{ tradeModId = "pseudo.pseudo_total_mana", modType = "BASE", modNames = { "Mana" } },
 	{ tradeModId = "pseudo.pseudo_total_strength", modType = "BASE", modNames = { "Strength" } },
 	{ tradeModId = "pseudo.pseudo_total_dexterity", modType = "BASE", modNames = { "Dexterity" } },
 	{ tradeModId = "pseudo.pseudo_total_intelligence", modType = "BASE", modNames = { "Intelligence" } },
@@ -112,52 +111,10 @@ local basicTradePseudoStats = {
 	{ tradeModId = "pseudo.pseudo_total_cold_resistance", modType = "BASE", modNames = { "ColdResist" } },
 	{ tradeModId = "pseudo.pseudo_total_lightning_resistance", modType = "BASE", modNames = { "LightningResist" } },
 	{ tradeModId = "pseudo.pseudo_total_chaos_resistance", modType = "BASE", modNames = { "ChaosResist" } },
-	{ tradeModId = "pseudo.pseudo_increased_movement_speed", modType = "INC", modNames = { "MovementSpeed" } },
-}
-
-local flatAccuracyFilterIds = {
-	explicit = "explicit.stat_803737631",
-	implicit = "implicit.stat_803737631",
 }
 
 local function logToFile(...)
 	ConPrintf(...)
-end
-
-local function sumFlatAccuracy(modLines)
-	local total = 0
-	for _, modLine in ipairs(modLines or {}) do
-		if modLine.modList and not modLine.extra then
-			for _, mod in ipairs(modLine.modList) do
-				if mod.name == "Accuracy" and mod.type == "BASE" and mod.flags == 0 and mod.keywordFlags == 0 and not mod[1] then
-					total = total + mod.value
-				end
-			end
-		end
-	end
-	return total
-end
-
-local function sumBasicModValues(modList, modType, modNames)
-	if not modList then
-		return 0
-	end
-	if modList.Sum then
-		return modList:Sum(modType, nil, unpack(modNames))
-	end
-
-	local modNameLookup = { }
-	for _, modName in ipairs(modNames) do
-		modNameLookup[modName] = true
-	end
-
-	local total = 0
-	for _, mod in ipairs(modList) do
-		if modNameLookup[mod.name] and mod.type == modType and mod.value and not mod[1] then
-			total = total + mod.value
-		end
-	end
-	return total
 end
 
 local TradeQueryGeneratorClass = newClass("TradeQueryGenerator", function(self, queryTab)
@@ -168,55 +125,76 @@ local TradeQueryGeneratorClass = newClass("TradeQueryGenerator", function(self, 
 	self.lastMaxPrice = nil
 	self.lastMaxPriceTypeIndex = nil
 	self.lastMaxLevel = nil
+	self.lastResistBuffer = DEFAULT_ELEMENTAL_RESIST_BUFFER
 end)
 
-function TradeQueryGeneratorClass:GetItemModListForSlot(item, slot)
-	if not item then
-		return nil
+function TradeQueryGeneratorClass:BuildPreserveThresholds(currentOutput, options)
+	currentOutput = currentOutput or { }
+	options = options or { }
+	local thresholds = {
+		Str = currentOutput.ReqStr or 0,
+		Dex = currentOutput.ReqDex or 0,
+		Int = currentOutput.ReqInt or 0,
+	}
+	local elementalBuffer = m_max(options.resistBuffer or DEFAULT_ELEMENTAL_RESIST_BUFFER, 0)
+	for _, elem in ipairs({ "Fire", "Cold", "Lightning" }) do
+		local resistKey = elem.."Resist"
+		local totalKey = resistKey.."Total"
+		local missingKey = "Missing"..resistKey
+		local currentResist = currentOutput[resistKey] or 0
+		local currentTotal = currentOutput[totalKey] or currentResist
+		if (currentOutput[missingKey] or 0) == 0 then
+			thresholds[totalKey] = m_min(currentTotal, currentResist + elementalBuffer)
+		else
+			thresholds[totalKey] = currentTotal
+		end
 	end
-	if not item.slotModList then
-		return item.modList
+	if (currentOutput.MissingChaosResist or 0) == 0 then
+		thresholds.ChaosResistTotal = currentOutput.ChaosResist or 0
+	else
+		thresholds.ChaosResistTotal = currentOutput.ChaosResistTotal or currentOutput.ChaosResist or 0
 	end
-	if item.type == "Ring" and slot and slot.slotName == "Ring 3" then
-		return item.slotModList[3] or item.modList
-	end
-	if slot and slot.slotName and slot.slotName:find(" 2") then
-		return item.slotModList[2] or item.modList
-	end
-	return item.slotModList[1] or item.modList
+	return thresholds
 end
 
-function TradeQueryGeneratorClass:BuildBasicStatFilters(item, slot)
+function TradeQueryGeneratorClass:BuildBasicStatFilters(blankOutput, thresholds)
 	local filters = { }
-	local modList = self:GetItemModListForSlot(item, slot)
-	if not modList then
+	if not blankOutput or not thresholds then
 		return filters
 	end
 
 	for _, statDef in ipairs(basicTradePseudoStats) do
-		local value = m_floor(sumBasicModValues(modList, statDef.modType, statDef.modNames))
+		local outputKey = statDef.modType == "BASE" and statDef.modNames[1] or statDef.modNames[1].."Total"
+		local thresholdKey = outputKey
+		if statDef.modNames[1] == "Strength" then
+			thresholdKey = "Str"
+			outputKey = "Str"
+		elseif statDef.modNames[1] == "Dexterity" then
+			thresholdKey = "Dex"
+			outputKey = "Dex"
+		elseif statDef.modNames[1] == "Intelligence" then
+			thresholdKey = "Int"
+			outputKey = "Int"
+		elseif statDef.modNames[1] == "FireResist" then
+			thresholdKey = "FireResistTotal"
+			outputKey = "FireResistTotal"
+		elseif statDef.modNames[1] == "ColdResist" then
+			thresholdKey = "ColdResistTotal"
+			outputKey = "ColdResistTotal"
+		elseif statDef.modNames[1] == "LightningResist" then
+			thresholdKey = "LightningResistTotal"
+			outputKey = "LightningResistTotal"
+		elseif statDef.modNames[1] == "ChaosResist" then
+			thresholdKey = "ChaosResistTotal"
+			outputKey = "ChaosResistTotal"
+		end
+		local value = m_floor((thresholds[thresholdKey] or 0) - (blankOutput[outputKey] or 0))
 		if value > 0 then
 			t_insert(filters, {
 				id = statDef.tradeModId,
 				value = { min = value },
 			})
 		end
-	end
-
-	local implicitAccuracy = m_floor(sumFlatAccuracy(item.implicitModLines))
-	if implicitAccuracy > 0 then
-		t_insert(filters, {
-			id = flatAccuracyFilterIds.implicit,
-			value = { min = implicitAccuracy },
-		})
-	end
-
-	local explicitAccuracy = m_floor(sumFlatAccuracy(item.explicitModLines))
-	if explicitAccuracy > 0 then
-		t_insert(filters, {
-			id = flatAccuracyFilterIds.explicit,
-			value = { min = explicitAccuracy },
-		})
 	end
 
 	return filters
@@ -962,6 +940,7 @@ function TradeQueryGeneratorClass:StartQuery(slot, options)
 		special = special,
 		testItem = testItem,
 		baseOutput = baseOutput,
+		blankOutput = baseItemOutput,
 		baseStatValue = compStatValue,
 		calcFunc = calcFunc,
 		options = options,
@@ -1003,8 +982,9 @@ function TradeQueryGeneratorClass:FinishQuery()
 	-- Calc original item Stats without anoint or enchant, and use that diff as a basis for default min sum.
 	local originalItem = self.calcContext.slot and self.itemsTab.items[self.calcContext.slot.selItemId]
 	local basicStatFilters = { }
-	if self.calcContext.options.preserveBasics and originalItem then
-		basicStatFilters = self:BuildBasicStatFilters(originalItem, self.calcContext.slot)
+	if self.calcContext.options.preserveBasics then
+		self.calcContext.options.preserveThresholds = self:BuildPreserveThresholds(self.calcContext.baseOutput, self.calcContext.options)
+		basicStatFilters = self:BuildBasicStatFilters(self.calcContext.blankOutput, self.calcContext.options.preserveThresholds)
 	end
 	self.calcContext.testItem.explicitModLines = { }
 	if originalItem then
@@ -1194,7 +1174,7 @@ function TradeQueryGeneratorClass:FinishQuery()
 	end
 
 	local queryJson = dkjson.encode(queryTable)
-	self.requesterCallback(self.requesterContext, queryJson, errMsg)
+	self.requesterCallback(self.requesterContext, queryJson, errMsg, self.calcContext.options)
 
 	-- Close blocker popup
 	main:ClosePopup()
@@ -1257,10 +1237,16 @@ function TradeQueryGeneratorClass:RequestQuery(slot, context, statWeights, callb
 	end
 
 	if existingItem then
-		controls.preserveBasics = new("CheckBoxControl", {"TOPRIGHT",lastItemAnchor,"BOTTOMRIGHT"}, {0, 5, 18}, "Preserve basic stats:", function(state) end)
+		controls.preserveBasics = new("CheckBoxControl", {"TOPRIGHT",lastItemAnchor,"BOTTOMRIGHT"}, {0, 5, 18}, "Preserve requirements/caps:", function(state) end)
 		controls.preserveBasics.state = (self.lastPreserveBasics == true)
-		controls.preserveBasics.tooltipText = "Require replacements to cover the current item's life, mana, movement speed, resistance, attribute, and flat accuracy bonuses."
+		controls.preserveBasics.tooltipText = "Require enough Strength, Dexterity, Intelligence, and resistance from the replacement to keep the build equippable and maintain your configured resistance targets."
 		updateLastAnchor(controls.preserveBasics)
+
+		controls.resistBuffer = new("EditControl", {"TOPLEFT",lastItemAnchor,"BOTTOMLEFT"}, {0, 5, 70, 18}, nil, nil, "%D")
+		controls.resistBuffer.buf = tostring(self.lastResistBuffer or DEFAULT_ELEMENTAL_RESIST_BUFFER)
+		controls.resistBufferLabel = new("LabelControl", {"RIGHT",controls.resistBuffer,"LEFT"}, {-5, 0, 0, 16}, "Extra Ele Res:")
+		controls.resistBuffer.tooltipText = "Additional elemental resistance over cap to preserve, up to your current uncapped resistance. Default 17 covers common map resistance penalties."
+		updateLastAnchor(controls.resistBuffer)
 	end
 
 	if isJewelSlot then
@@ -1361,6 +1347,8 @@ function TradeQueryGeneratorClass:RequestQuery(slot, context, statWeights, callb
 		end
 		if controls.preserveBasics then
 			self.lastPreserveBasics, options.preserveBasics = controls.preserveBasics.state, controls.preserveBasics.state
+			options.resistBuffer = tonumber(controls.resistBuffer.buf) or DEFAULT_ELEMENTAL_RESIST_BUFFER
+			self.lastResistBuffer = options.resistBuffer
 		end
 		if controls.influence1 then
 			self.lastInfluence1, options.influence1 = controls.influence1.selIndex, controls.influence1.selIndex

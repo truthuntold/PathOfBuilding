@@ -59,19 +59,6 @@ describe("TradeQueryGenerator", function()
     end)
 
     describe("Basic stat filters", function()
-        local function makeModList(baseValues, incValues)
-            return {
-                Sum = function(_, modType, _, ...)
-                    local values = modType == "BASE" and (baseValues or {}) or (incValues or {})
-                    local total = 0
-                    for i = 1, select("#", ...) do
-                        total = total + (values[select(i, ...)] or 0)
-                    end
-                    return total
-                end
-            }
-        end
-
         local function findFilter(filters, id)
             for _, filter in ipairs(filters) do
                 if filter.id == id then
@@ -80,54 +67,58 @@ describe("TradeQueryGenerator", function()
             end
         end
 
-        it("adds preserve-basics filters for core requirements and defences", function()
-            local item = {
-                modList = makeModList({
-                    Life = 72,
-                    Mana = 18,
-                    Strength = 30,
-                    Dexterity = 14,
-                    Intelligence = 9,
-                    FireResist = 41,
-                    ColdResist = 17,
-                    LightningResist = 17,
-                    ChaosResist = 12,
-                }, {
-                    MovementSpeed = 30,
-                }),
-                implicitModLines = { },
-                explicitModLines = {
-                    {
-                        modList = {
-                            { name = "Accuracy", type = "BASE", value = 210, flags = 0, keywordFlags = 0 }
-                        }
-                    }
-                }
-            }
+        it("derives requirement and resistance thresholds from the current build", function()
+            local thresholds = mock_queryGen:BuildPreserveThresholds({
+                ReqStr = 140,
+                ReqDex = 110,
+                ReqInt = 90,
+                FireResist = 75,
+                FireResistTotal = 88,
+                ColdResist = 75,
+                ColdResistTotal = 120,
+                LightningResist = 70,
+                LightningResistTotal = 70,
+                ChaosResist = 76,
+                MissingFireResist = 0,
+                MissingColdResist = 0,
+                MissingLightningResist = 5,
+                MissingChaosResist = 0,
+            }, {
+                resistBuffer = 17,
+            })
 
-            local filters = mock_queryGen:BuildBasicStatFilters(item, { slotName = "Boots" })
-
-            assert.are.equal(72, findFilter(filters, "pseudo.pseudo_total_life").value.min)
-            assert.are.equal(30, findFilter(filters, "pseudo.pseudo_total_strength").value.min)
-            assert.are.equal(41, findFilter(filters, "pseudo.pseudo_total_fire_resistance").value.min)
-            assert.are.equal(30, findFilter(filters, "pseudo.pseudo_increased_movement_speed").value.min)
-            assert.are.equal(210, findFilter(filters, "explicit.stat_803737631").value.min)
+            assert.are.equal(140, thresholds.Str)
+            assert.are.equal(88, thresholds.FireResistTotal)
+            assert.are.equal(92, thresholds.ColdResistTotal)
+            assert.are.equal(70, thresholds.LightningResistTotal)
+            assert.are.equal(76, thresholds.ChaosResistTotal)
         end)
 
-        it("uses the correct slot-specific mod list for swapped weapons and rings", function()
-            local item = {
-                type = "One Handed Sword",
-                slotModList = {
-                    makeModList({ Strength = 10 }),
-                    makeModList({ Strength = 35 }),
-                },
-                implicitModLines = { },
-                explicitModLines = { },
-            }
+        it("only asks for the amount missing after removing the current item", function()
+            local filters = mock_queryGen:BuildBasicStatFilters({
+                Str = 130,
+                Dex = 115,
+                Int = 87,
+                FireResistTotal = 80,
+                ColdResistTotal = 92,
+                LightningResistTotal = 70,
+                ChaosResistTotal = 60,
+            }, {
+                Str = 140,
+                Dex = 110,
+                Int = 90,
+                FireResistTotal = 92,
+                ColdResistTotal = 92,
+                LightningResistTotal = 92,
+                ChaosResistTotal = 76,
+            })
 
-            local filters = mock_queryGen:BuildBasicStatFilters(item, { slotName = "Weapon 2 Swap" })
-
-            assert.are.equal(35, findFilter(filters, "pseudo.pseudo_total_strength").value.min)
+            assert.are.equal(10, findFilter(filters, "pseudo.pseudo_total_strength").value.min)
+            assert.is_nil(findFilter(filters, "pseudo.pseudo_total_dexterity"))
+            assert.are.equal(3, findFilter(filters, "pseudo.pseudo_total_intelligence").value.min)
+            assert.are.equal(12, findFilter(filters, "pseudo.pseudo_total_fire_resistance").value.min)
+            assert.are.equal(22, findFilter(filters, "pseudo.pseudo_total_lightning_resistance").value.min)
+            assert.are.equal(16, findFilter(filters, "pseudo.pseudo_total_chaos_resistance").value.min)
         end)
     end)
 end)

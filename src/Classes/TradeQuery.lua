@@ -27,6 +27,7 @@ local TradeQueryClass = newClass("TradeQuery", function(self, itemsTab)
 	self.resultTbl = { }
 	self.sortedResultTbl = { }
 	self.itemIndexTbl = { }
+	self.searchOptions = { }
 	-- tooltip acceleration tables
 	self.onlyWeightedBaseOutput = { }
 	self.lastComparedWeightList = { }
@@ -721,20 +722,24 @@ function TradeQueryClass:GetResultEvaluation(row_idx, result_index, calcFunc, ba
 		for nodeName in (result.item_string.."\r\n"):gmatch("1 Added Passive Skill is (.-)\r?\n") do
 			t_insert(addedNodes, self.itemsTab.build.spec.tree.clusterNodeMap[nodeName])
 		end
-		local output12  = self:ReduceOutput(calcFunc({ addNodes = { [addedNodes[1]] = true, [addedNodes[2]] = true } }))
-		local output13  = self:ReduceOutput(calcFunc({ addNodes = { [addedNodes[1]] = true, [addedNodes[3]] = true } }))
-		local output23  = self:ReduceOutput(calcFunc({ addNodes = { [addedNodes[2]] = true, [addedNodes[3]] = true } }))
-		local output123 = self:ReduceOutput(calcFunc({ addNodes = { [addedNodes[1]] = true, [addedNodes[2]] = true, [addedNodes[3]] = true } }))
+		local fullOutput12  = calcFunc({ addNodes = { [addedNodes[1]] = true, [addedNodes[2]] = true } })
+		local fullOutput13  = calcFunc({ addNodes = { [addedNodes[1]] = true, [addedNodes[3]] = true } })
+		local fullOutput23  = calcFunc({ addNodes = { [addedNodes[2]] = true, [addedNodes[3]] = true } })
+		local fullOutput123 = calcFunc({ addNodes = { [addedNodes[1]] = true, [addedNodes[2]] = true, [addedNodes[3]] = true } })
+		local output12  = self:ReduceOutput(fullOutput12)
+		local output13  = self:ReduceOutput(fullOutput13)
+		local output23  = self:ReduceOutput(fullOutput23)
+		local output123 = self:ReduceOutput(fullOutput123)
 		-- Sometimes the third node is as powerful as a wet noodle, so use weight per point spent, including the jewel socket
 		local weight12  = self.tradeQueryGenerator.WeightedRatioOutputs(baseOutput, output12,  self.statSortSelectionList) / 4
 		local weight13  = self.tradeQueryGenerator.WeightedRatioOutputs(baseOutput, output13,  self.statSortSelectionList) / 4
 		local weight23  = self.tradeQueryGenerator.WeightedRatioOutputs(baseOutput, output23,  self.statSortSelectionList) / 4
 		local weight123 = self.tradeQueryGenerator.WeightedRatioOutputs(baseOutput, output123, self.statSortSelectionList) / 5
 		result.evaluation = {
-			{ output = output12,  weight = weight12,  DNs = { addedNodes[1].dn, addedNodes[2].dn } },
-			{ output = output13,  weight = weight13,  DNs = { addedNodes[1].dn, addedNodes[3].dn } },
-			{ output = output23,  weight = weight23,  DNs = { addedNodes[2].dn, addedNodes[3].dn } },
-			{ output = output123, weight = weight123, DNs = { addedNodes[1].dn, addedNodes[2].dn, addedNodes[3].dn } },
+			{ output = output12,  fullOutput = fullOutput12,  weight = weight12,  DNs = { addedNodes[1].dn, addedNodes[2].dn } },
+			{ output = output13,  fullOutput = fullOutput13,  weight = weight13,  DNs = { addedNodes[1].dn, addedNodes[3].dn } },
+			{ output = output23,  fullOutput = fullOutput23,  weight = weight23,  DNs = { addedNodes[2].dn, addedNodes[3].dn } },
+			{ output = output123, fullOutput = fullOutput123, weight = weight123, DNs = { addedNodes[1].dn, addedNodes[2].dn, addedNodes[3].dn } },
 		}
 		table.sort(result.evaluation, function(a, b) return a.weight > b.weight end)
 	else
@@ -743,11 +748,34 @@ function TradeQueryClass:GetResultEvaluation(row_idx, result_index, calcFunc, ba
 			item.enchantModLines = { }
 			item:BuildAndParseRaw()
 		end
-		local output = self:ReduceOutput(calcFunc({ repSlotName = slotName, repItem = item }))
+		local fullOutput = calcFunc({ repSlotName = slotName, repItem = item })
+		local output = self:ReduceOutput(fullOutput)
 		local weight = self.tradeQueryGenerator.WeightedRatioOutputs(baseOutput, output, self.statSortSelectionList)
-		result.evaluation = {{ output = output, weight = weight }}
+		result.evaluation = {{ output = output, fullOutput = fullOutput, weight = weight }}
 	end
 	return result.evaluation
+end
+
+function TradeQueryClass:ResultMatchesSearchOptions(row_idx, result_index, calcFunc, baseOutput)
+	local options = self.searchOptions[row_idx]
+	if not options or not options.preserveBasics or not options.preserveThresholds then
+		return true
+	end
+	for _, eval in ipairs(self:GetResultEvaluation(row_idx, result_index, calcFunc, baseOutput)) do
+		local output = eval.fullOutput
+		local thresholds = options.preserveThresholds
+		if output
+			and (output.Str or 0) >= (thresholds.Str or 0)
+			and (output.Dex or 0) >= (thresholds.Dex or 0)
+			and (output.Int or 0) >= (thresholds.Int or 0)
+			and (output.FireResistTotal or output.FireResist or 0) >= (thresholds.FireResistTotal or 0)
+			and (output.ColdResistTotal or output.ColdResist or 0) >= (thresholds.ColdResistTotal or 0)
+			and (output.LightningResistTotal or output.LightningResist or 0) >= (thresholds.LightningResistTotal or 0)
+			and (output.ChaosResistTotal or output.ChaosResist or 0) >= (thresholds.ChaosResistTotal or 0) then
+			return true
+		end
+	end
+	return false
 end
 
 -- Method to update controls after a search is completed
@@ -825,12 +853,19 @@ function TradeQueryClass:SortFetchResults(row_idx, mode)
 	local newTbl = {}
 	if mode == self.sortModes.Weight then
 		for index, _ in pairs(self.resultTbl[row_idx]) do
-			t_insert(newTbl, { outputAttr = index, index = index })
+			if self:ResultMatchesSearchOptions(row_idx, index) then
+				t_insert(newTbl, { outputAttr = index, index = index })
+			end
+		end
+		if #newTbl == 0 then
+			return nil, "No Matching Results"
 		end
 		return newTbl
 	elseif mode == self.sortModes.StatValue  then
 		for result_index = 1, #self.resultTbl[row_idx] do
-			t_insert(newTbl, { outputAttr = getResultWeight(result_index), index = result_index })
+			if self:ResultMatchesSearchOptions(row_idx, result_index, calcFunc, baseOutput) then
+				t_insert(newTbl, { outputAttr = getResultWeight(result_index), index = result_index })
+			end
 		end
 		table.sort(newTbl, function(a,b) return a.outputAttr > b.outputAttr end)
 	elseif mode == self.sortModes.StatValuePrice then
@@ -839,7 +874,9 @@ function TradeQueryClass:SortFetchResults(row_idx, mode)
 			return nil, "MissingConversionRates"
 		end
 		for result_index = 1, #self.resultTbl[row_idx] do
-			t_insert(newTbl, { outputAttr = getResultWeight(result_index) / priceTable[result_index], index = result_index })
+			if self:ResultMatchesSearchOptions(row_idx, result_index, calcFunc, baseOutput) then
+				t_insert(newTbl, { outputAttr = getResultWeight(result_index) / priceTable[result_index], index = result_index })
+			end
 		end
 		table.sort(newTbl, function(a,b) return a.outputAttr > b.outputAttr end)
 	elseif mode == self.sortModes.Price then
@@ -848,11 +885,16 @@ function TradeQueryClass:SortFetchResults(row_idx, mode)
 			return nil, "MissingConversionRates"
 		end
 		for result_index, price in pairs(priceTable) do
-			t_insert(newTbl, { outputAttr = price, index = result_index })
+			if self:ResultMatchesSearchOptions(row_idx, result_index, calcFunc, baseOutput) then
+				t_insert(newTbl, { outputAttr = price, index = result_index })
+			end
 		end
 		table.sort(newTbl, function(a,b) return a.outputAttr < b.outputAttr end)
 	else
 		return nil, "InvalidSort"
+	end
+	if #newTbl == 0 then
+		return nil, "No Matching Results"
 	end
 	return newTbl
 end
@@ -879,13 +921,14 @@ function TradeQueryClass:PriceItemRowDisplay(row_idx, top_pane_alignment_ref, ro
 	local nameColor = slotTbl.unique and colorCodes.UNIQUE or "^7"
 	controls["name"..row_idx] = new("LabelControl", top_pane_alignment_ref, {0, row_idx*(row_height + row_vertical_padding), 100, row_height - 4}, nameColor..slotTbl.slotName)
 	controls["bestButton"..row_idx] = new("ButtonControl", { "LEFT", controls["name"..row_idx], "LEFT"}, {100 + 8, 0, 80, row_height}, "Find best", function()
-		self.tradeQueryGenerator:RequestQuery(activeSlot, { slotTbl = slotTbl, controls = controls, row_idx = row_idx }, self.statSortSelectionList, function(context, query, errMsg)
+		self.tradeQueryGenerator:RequestQuery(activeSlot, { slotTbl = slotTbl, controls = controls, row_idx = row_idx }, self.statSortSelectionList, function(context, query, errMsg, queryOptions)
 			if errMsg then
 				self:SetNotice(context.controls.pbNotice, colorCodes.NEGATIVE .. errMsg)
 				return
 			else
 				self:SetNotice(context.controls.pbNotice, "")
 			end
+			self.searchOptions[context.row_idx] = queryOptions
 			if main.POESESSID == nil or main.POESESSID == "" then
 				local url = self.tradeQueryRequests:buildUrl(self.hostName .. "trade/search", self.pbRealm, self.pbLeague)
 				url = url .. "?q=" .. urlEncode(query)
@@ -981,6 +1024,7 @@ function TradeQueryClass:PriceItemRowDisplay(row_idx, top_pane_alignment_ref, ro
 		self.itemIndexTbl[row_idx] = nil
 		self.sortedResultTbl[row_idx] = nil
 		self.resultTbl[row_idx] = nil
+		self.searchOptions[row_idx] = nil
 		self.totalPrice[row_idx] = nil
 		self.controls.fullPrice.label = "Total Price: " .. self:GetTotalPriceString()
 	end)
